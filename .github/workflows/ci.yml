@@ -9,8 +9,8 @@ on:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -61,7 +61,7 @@ jobs:
       - name: Lint Dockerfile
         uses: immanuwell/dockerfile-roast@aa73c7a170beb780292b63a1d52025ce57092645 # 1.8.0
         with:
-          image-tag: "1.7.0@sha256:4f31be49f26804c0a2f8a0ab0ae578719e30376323e8fd5951c6dcc79a478b40"
+          image-tag: "1.8.0@sha256:3034f4ead77e2d649daf2214efeba8ecbfc79cd5af9536bbf39c5859edc53df0"
       - name: Build container
         run: docker build --tag healthchecks-go:test .
       - name: Validate example inside container
@@ -79,6 +79,7 @@ jobs:
           curl --fail --silent http://127.0.0.1:18080/api/v3/status/
           CANDIDATE_URL=http://127.0.0.1:18080 bash tests/compatibility/run-upstream.sh
 
+  # latest tracks verified default-branch revisions. Deployments pin the published digest.
   publish:
     concurrency:
       group: ghcr-${{ github.repository }}
@@ -91,34 +92,9 @@ jobs:
     permissions:
       contents: read
       packages: write
-    env:
-      IMAGE: ghcr.io/${{ github.repository }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-      - name: Log in to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and publish image
-        id: image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        uses: $/.github/actions/publish-image
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ env.IMAGE }}:latest
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=healthchecks-go
-          cache-to: type=gha,mode=max,scope=healthchecks-go
-      - name: Report published digest
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: echo "$IMAGE@$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          image: ghcr.io/${{ github.repository }}
+          token: ${{ github.token }}
