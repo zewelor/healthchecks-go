@@ -325,7 +325,9 @@ func TestPostgresRemovedAndReaddedCheckRejectsStaleCompletion(t *testing.T) {
 	if err := e.Reload(parseTestConfig(t, config)); err != nil {
 		t.Fatalf("re-add check: %v", err)
 	}
-	e.finishDelivery(oldDelivery, 204, "", nil)
+	if err := e.finishDelivery(oldDelivery, 204, "", nil); err != nil {
+		t.Fatalf("complete stale delivery: %v", err)
+	}
 	view := postgresOnlyCheck(t, e.Engine)
 	wantKey := parseTestConfig(t, config).Checks[0].Key
 	if view.Key != wantKey || view.Status != "awaiting" {
