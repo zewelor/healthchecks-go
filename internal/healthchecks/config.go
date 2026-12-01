@@ -93,6 +93,7 @@ func ParseConfig(data []byte, lookup func(string) (string, bool)) (*Config, erro
 	if err := dec.Decode(&c); err != nil {
 		return nil, errors.New("invalid YAML: check syntax, field names, duplicate keys, and value types")
 	}
+	//nolint:errorlint // YAML decoding returns literal io.EOF at the end of the stream.
 	if err := dec.Decode(new(any)); err != io.EOF {
 		return nil, errors.New("configuration must contain one YAML document")
 	}

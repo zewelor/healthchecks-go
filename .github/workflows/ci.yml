@@ -46,12 +46,19 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version-file: .tool-versions
+          install-only: true
       - name: Check formatting
         run: test -z "$(gofmt -l cmd internal tests/e2e)"
       - name: Check Go module files
         run: go mod tidy -diff
       - name: Vet
         run: go vet ./...
+      - name: Lint Go
+        run: golangci-lint run ./...
       - name: Test with race detector
         run: go test -race ./...
       - name: Fuzz parsers and JSON encoding
