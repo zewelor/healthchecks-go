@@ -40,7 +40,8 @@ runs:
         if [[ "${GITHUB_SHA}" == "${tip}" ]]; then
           echo "publish=true" >> "${GITHUB_OUTPUT}"
         else
-          echo "::notice::Skipping superseded commit ${GITHUB_SHA} (current tip: ${tip})."
+          echo "::error::Verified commit ${GITHUB_SHA} is no longer main (${tip}). Recover publication with a manual CI run on main."
+          exit 1
         fi
 
     - name: Build and publish image
