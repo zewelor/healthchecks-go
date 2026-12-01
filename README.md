@@ -105,6 +105,6 @@ go test -race ./...
 
 See the [reference](docs/reference.md#testing) for PostgreSQL integration tests and compatibility checks.
 
-CI runs for pull requests and pushes to `main`. After CI passes, pushes to `main` and manual runs on `main` publish an image, including test-only and configuration-only changes.
+CI runs for pull requests and pushes to `main`. The [workflow](.github/workflows/ci.yml) defines when to build and publish the image.
 
 Licensed under [MIT](LICENSE).

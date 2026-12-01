@@ -17,7 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pull-requests: read
     timeout-minutes: 15
+    outputs:
+      image: ${{ steps.paths.outputs.image }}
     services:
       postgres:
         image: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
@@ -42,6 +45,28 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Check image and container validation inputs
+        id: paths
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            # Keep the image filter aligned with Dockerfile and .dockerignore.
+            image:
+              - 'Dockerfile'
+              - '.dockerignore'
+              - 'Dockerfile.dockerignore'
+              - 'go.mod'
+              - 'go.sum'
+              - 'LICENSE'
+              - 'cmd/**'
+              - 'internal/**'
+              - '!**/*_test.go'
+            smoke:
+              - 'config.example.yml'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/publish-image/**'
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -70,8 +95,10 @@ jobs:
         with:
           image-tag: "1.8.0@sha256:3034f4ead77e2d649daf2214efeba8ecbfc79cd5af9536bbf39c5859edc53df0"
       - name: Build container
+        if: &validate_image github.event_name == 'workflow_dispatch' || steps.paths.outputs.image == 'true' || steps.paths.outputs.smoke == 'true'
         run: docker build --tag healthchecks-go:test .
       - name: Validate example inside container
+        if: *validate_image
         run: docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --volume "$PWD/config.example.yml:/config/config.yml:ro" healthchecks-go:test -check
       - name: Compare Ping API with Healthchecks v4.4
         run: |
@@ -86,14 +113,16 @@ jobs:
           curl --fail --silent http://127.0.0.1:18080/api/v3/status/
           CANDIDATE_URL=http://127.0.0.1:18080 bash tests/compatibility/run-upstream.sh
 
-  # latest tracks verified default-branch revisions. Deployments pin the published digest.
+  # latest tracks verified changes to image inputs on main. A manual run on main can recover publication.
   publish:
     concurrency:
       group: ghcr-${{ github.repository }}
       queue: max
       cancel-in-progress: false
     needs: test
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.event_name != 'pull_request'
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.event_name == 'push' && needs.test.outputs.image == 'true') || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
