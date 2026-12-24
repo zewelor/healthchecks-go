@@ -91,7 +91,7 @@ jobs:
           go test ./internal/healthchecks -run '^$' -fuzz '^FuzzUnknownPing$' -fuzztime 5s
           go test ./internal/healthchecks -run '^$' -fuzz '^FuzzWebhookJSON$' -fuzztime 5s
       - name: Lint Dockerfile
-        uses: immanuwell/dockerfile-roast@08a71c7dfff654840e1abfac46cd7ef47415f179 # 1.9.0
+        uses: immanuwell/dockerfile-roast@84a53b9be7c5ca1e13534cb601f8edc4077fb7ef # 1.10.0
         with:
           image-tag: "1.8.0@sha256:3034f4ead77e2d649daf2214efeba8ecbfc79cd5af9536bbf39c5859edc53df0"
       - name: Build container
