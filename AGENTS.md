@@ -9,5 +9,8 @@ Keep the verdict independent of dashboard refreshes and webhook delivery.
 
 - Keep the service small and easy to self-host.
 - Support GitOps by keeping check configuration declarative in YAML.
+- On startup, apply the declared configuration and restore monitoring
+  state from PostgreSQL. Restarts and redeployments alone must not
+  clear outages, reset deadlines or discard pending alerts.
 - Keep the dashboard minimal and read-only.
 - Prefer simple solutions with few dependencies and low operational overhead.
