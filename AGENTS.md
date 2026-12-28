@@ -1,0 +1,13 @@
+# North Star
+
+Help operators tell whether a scheduled job reported success on time.
+For active checks, judge the outcome by the [ping contract](docs/reference.md#ping-api)
+and the configured deadline. Activity alone cannot establish success.
+Keep the verdict independent of dashboard refreshes and webhook delivery.
+
+## Design principles
+
+- Keep the service small and easy to self-host.
+- Support GitOps by keeping check configuration declarative in YAML.
+- Keep the dashboard minimal and read-only.
+- Prefer simple solutions with few dependencies and low operational overhead.
