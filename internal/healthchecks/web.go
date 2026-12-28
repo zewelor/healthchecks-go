@@ -107,6 +107,11 @@ var dashboardTemplate = template.Must(template.New("dashboard").Funcs(template.F
 
 func renderDashboard(w http.ResponseWriter, r *http.Request, e *Engine) {
 	setDashboardHeaders(w)
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeDashboardError(w, r, http.StatusMethodNotAllowed, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Method not allowed</title></head><body><h1>Method not allowed</h1><p>Use GET or HEAD.</p></body></html>`)
+		return
+	}
 	data := dashboardData{Style: template.CSS(dashboardStyles), Script: template.JS(dashboardScript), ThemeScript: template.JS(dashboardThemeScript), Now: e.now()}
 	if r.URL.EscapedPath() != r.URL.Path || (r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/checks/")) {
 		data.Info = e.Info()
@@ -152,11 +157,6 @@ func renderDashboard(w http.ResponseWriter, r *http.Request, e *Engine) {
 		}
 	}
 
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		writeDashboardError(w, r, http.StatusMethodNotAllowed, `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Method not allowed</title></head><body><h1>Method not allowed</h1><p>Use GET or HEAD.</p></body></html>`)
-		return
-	}
 	renderDashboardPage(w, r, http.StatusOK, data)
 }
 

@@ -373,6 +373,41 @@ func TestPostgresRejectsUnknownSchemaVersion(t *testing.T) {
 	}
 }
 
+func TestPostgresAcknowledgementRollbackDoesNotRedeliverPermanentFailure(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	config := postgresConfig(testUUID, "24h", "1m", true, false, "https://example.test/hook")
+	e := fixture.open(t, config, func() time.Time { return now })
+	postgresPing(t, e.Engine, testUUID, Input{Kind: "fail"})
+	ctx := context.Background()
+	d, _ := e.prepareDelivery(ctx)
+	if d == nil {
+		t.Fatal("missing down delivery")
+	}
+
+	// Reject the write after finishDelivery has updated the in-memory state.
+	admin, err := pgx.Connect(ctx, fixture.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	if _, err := admin.Exec(ctx, `ALTER TABLE public.check_state ADD CONSTRAINT reject_ack CHECK (false) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.finishDelivery(d, http.StatusBadRequest, "", nil); err == nil || !strings.Contains(err.Error(), "SQLSTATE 23514") {
+		t.Fatalf("expected check constraint violation during acknowledgement, got %v", err)
+	}
+	if _, err := admin.Exec(ctx, `ALTER TABLE public.check_state DROP CONSTRAINT reject_ack`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.finishDelivery(d, http.StatusBadRequest, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if next, wait := e.prepareDelivery(ctx); next != nil || wait != 0 {
+		t.Fatalf("unexpected retry after HTTP 400 acknowledgement: delivery=%v wait=%s", next != nil, wait)
+	}
+}
+
 func TestPostgresAcknowledgementRetryKeepsOriginalReceiverDeadline(t *testing.T) {
 	fixture := newPostgresFixture(t)
 	proxy := newDatabaseProxy(t)

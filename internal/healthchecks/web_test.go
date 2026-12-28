@@ -168,6 +168,25 @@ func TestDashboardExactPathsAndMethods(t *testing.T) {
 	}
 }
 
+func TestDashboardMethodNotAllowedSkipsSnapshot(t *testing.T) {
+	nowCalls := 0
+	now := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC)
+	e := NewEngine(parseTestConfig(t, simpleConfig), func() time.Time {
+		nowCalls++
+		return now
+	})
+	for _, path := range []string{"/", "/checks/missing", "/unknown"} {
+		before := nowCalls
+		w := dashboardRequest(e, http.MethodPost, path)
+		if w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET, HEAD" {
+			t.Fatalf("POST %s status/Allow = %d/%q, want 405/GET, HEAD", path, w.Code, w.Header().Get("Allow"))
+		}
+		if nowCalls != before {
+			t.Fatalf("POST %s called Engine.now %d times, want 0", path, nowCalls-before)
+		}
+	}
+}
+
 func TestDashboardHeadHasHeadersButNoBody(t *testing.T) {
 	e := dashboardEngine(t)
 	paths := []string{"/", "/checks/" + e.Snapshot()[0].Key}

@@ -19,6 +19,7 @@ const (
 	maxWebhookMessageRunes = 1000
 	webhookRetryBase       = time.Second
 	webhookRetryMaximum    = 5 * time.Minute
+	maxWebhookRetryAfter   = 24 * time.Hour
 )
 
 // delivery identifies a persisted notification intent across state copies and reconnects.
@@ -289,11 +290,8 @@ func retryAfterDelay(value string, now time.Time) time.Duration {
 		return -1
 	}
 	if seconds, err := strconv.ParseUint(value, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-		// Saturate only at time.Duration's representation limit, not the
-		// exponential backoff cap: a recipient can request a longer pause.
-		maximum := time.Duration(1<<63 - 1)
-		if seconds > uint64(maximum/time.Second) {
-			return maximum
+		if seconds >= uint64(maxWebhookRetryAfter/time.Second) {
+			return maxWebhookRetryAfter
 		}
 		return time.Duration(seconds) * time.Second
 	}
@@ -305,7 +303,7 @@ func retryAfterDelay(value string, now time.Time) time.Duration {
 	if delay < 0 {
 		return 0
 	}
-	return delay
+	return min(delay, maxWebhookRetryAfter)
 }
 
 func webhookMessage(status, name, reason, detailURL string) string {

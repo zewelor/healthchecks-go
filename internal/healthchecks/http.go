@@ -1,6 +1,7 @@
 package healthchecks
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"io"
@@ -153,7 +154,9 @@ func (h *handler) metrics(w http.ResponseWriter, r *http.Request) {
 			respond(w, r, 401, "bearer token required")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, "Bearer ")), []byte(h.metricsKey)) != 1 {
+		gotHash := sha256.Sum256([]byte(strings.TrimPrefix(auth, "Bearer ")))
+		wantHash := sha256.Sum256([]byte(h.metricsKey))
+		if subtle.ConstantTimeCompare(gotHash[:], wantHash[:]) != 1 {
 			respond(w, r, 403, "forbidden")
 			return
 		}
