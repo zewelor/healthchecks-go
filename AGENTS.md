@@ -9,6 +9,9 @@ Keep the verdict independent of dashboard refreshes and webhook delivery.
 
 - Keep the service small and easy to self-host.
 - Support GitOps by keeping check configuration declarative in YAML.
+  Job authors must define each check explicitly. CI may only validate
+  and combine those definitions. Never infer checks from CronJob labels
+  or schedules.
 - On startup, apply the declared configuration and restore monitoring
   state from PostgreSQL. Restarts and redeployments alone must not
   clear outages, reset deadlines or discard pending alerts.
