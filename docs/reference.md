@@ -70,7 +70,38 @@ Reload the page manually to see new pings and updated statuses; no updates are f
 
 Grace applies both to missed successes and unfinished executions. Explicit failures act immediately.
 Paused checks ignore pings for state changes; unpausing starts a new observation period.
-Database failures return `503`; retrying an uncertain response can record a ping twice.
+
+### Keep the job exit status
+
+With `./job && curl -f ...`, the scheduler gets curl's exit status after a successful job.
+If the server keeps returning `503`, curl exits with 22 after retries. Appending `|| true`
+to the whole command would also hide a real job failure.
+
+For success-only reporting, set `PING_URL` to the check's direct `/ping/<uuid>` URL.
+Use curl with `--retry-connrefused` support (added in 7.52.0). Replace `./job` with the
+executable and its arguments in this standalone script.
+
+```sh
+#!/bin/sh
+./job || exit "$?"
+
+if ! status=$(curl -q -fsS -m 10 --retry 5 --retry-connrefused \
+    -o /dev/null -w '%{http_code}' "$PING_URL") || [ "$status" != 200 ]; then
+    echo "Job succeeded, monitoring ping unconfirmed" >&2
+fi
+exit 0
+```
+
+Only the ping is retried. Allow time for up to six attempts (10 seconds each) plus backoff
+in the job's time limit. A redirect can pass `curl -f`, so the script checks for HTTP 200.
+An unreachable service also triggers the warning. In Kubernetes, if all Pods fail
+[readiness](#metrics-and-health), the Service may have no ready endpoint to answer the request.
+
+HTTP 200 confirms that PostgreSQL committed the state transaction. If the server cannot confirm
+the commit, it returns `503`. There is no queue. After reconnecting or restarting, the server
+restores committed state. A missing success can still trigger an alert even when the job exited 0.
+If only the commit response was lost, retrying can record a second success at a later time.
+`rid` correlates events and does not deduplicate retries.
 
 ## Metrics and health
 
@@ -132,6 +163,13 @@ arrive out of order. When successful `down` and `up` deliveries overlap, the wor
 status again to the same recipient. This can repeat a notification the recipient already received.
 
 ## Testing
+
+To test the [shell example](#keep-the-job-exit-status), run it with `sh -e` against a disposable
+local instance with an active check. Substitute `sh -c 'exit 42'` for `./job` and expect
+exit 42 with no ping.
+With `true`, expect exit 0 and a recorded success. Disconnect the instance from PostgreSQL
+and repeat with `true`. Expect exit 0 with a warning after retries. Reconnect and verify that
+the last success time is unchanged. Repeat with an unused local port to test connection refusal.
 
 The browser regression test requires `agent-browser` with Chromium installed:
 

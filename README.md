@@ -83,6 +83,8 @@ For cron syntax, webhooks, and other details, see the [reference](docs/reference
 
 Send a success ping to `/ping/<uuid>`. Append `/start`, `/fail`, `/log`, or an exit code `/0`–`/255` for other events.
 Generate the configured URLs with `-list-ping-urls`; validate configuration with `-check`.
+To keep a monitoring outage from failing a successful job, use the
+[shell example](docs/reference.md#keep-the-job-exit-status).
 
 Prometheus metrics are available at `/metrics`. Set `HC_METRICS_KEY` to require a Bearer token.
 The dashboard has no built-in login; use an authentication proxy if needed.
