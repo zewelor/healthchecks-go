@@ -44,7 +44,7 @@ func (w *ConfigWatcher) Check() (bool, error) {
 		w.engine.SetReloadError(err.Error())
 		return false, err
 	}
-	if bytes.Equal(data, w.last) {
+	if w.last != nil && bytes.Equal(data, w.last) {
 		w.engine.SetReloadError("")
 		return false, nil
 	}
@@ -54,6 +54,9 @@ func (w *ConfigWatcher) Check() (bool, error) {
 		return false, err
 	}
 	if err := w.engine.Reload(c); err != nil {
+		// PostgreSQL may have committed even if the response was lost.
+		// Reconcile the next file even if it reverts to the previous bytes.
+		w.last = nil
 		w.engine.SetReloadError(err.Error())
 		return false, err
 	}

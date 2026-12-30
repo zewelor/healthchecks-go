@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,9 +23,9 @@ const (
 	maxWebhookRetryAfter   = 24 * time.Hour
 )
 
-// delivery identifies a persisted notification intent across state copies and reconnects.
+// delivery identifies one attempt to send a persisted notification.
 type delivery struct {
-	token, incarnation string
+	token, recipientID string
 	completedAt        time.Time
 	cancel             context.CancelFunc
 	ctx                context.Context
@@ -56,6 +57,11 @@ func (e *Engine) RunWebhook(ctx context.Context) {
 			for e.finishDelivery(d, status, retryAfter, err) != nil {
 				select {
 				case <-ctx.Done():
+					// The first acknowledgement can discover a dead session.
+					// Allow one bounded reconnect before the sender exits.
+					if ackErr := e.finishDelivery(d, status, retryAfter, err); ackErr != nil {
+						slog.Error("Webhook result could not be saved during shutdown", "error", ackErr)
+					}
 					return
 				case <-time.After(time.Second):
 				}
@@ -63,6 +69,11 @@ func (e *Engine) RunWebhook(ctx context.Context) {
 			continue
 		}
 
+		// A peer can accept a ping or release the sender lock without
+		// signaling this process. Recheck even when locally idle.
+		if e.store != nil && (wait == 0 || wait > time.Second) {
+			wait = time.Second
+		}
 		var timer *time.Timer
 		var timerC <-chan time.Time
 		if wait > 0 {
@@ -89,18 +100,17 @@ func (e *Engine) RunWebhook(ctx context.Context) {
 func (e *Engine) prepareDelivery(parent context.Context) (*delivery, time.Duration) {
 	var d *delivery
 	var wait time.Duration
-	err := e.transact(parent, func() { d, wait = e.prepareDeliveryLocked(parent) })
+	err := e.transact(parent, nil, func(now time.Time) { d, wait = e.prepareDeliveryLocked(parent, now) })
 	if err != nil {
 		return nil, time.Second
 	}
 	return d, wait
 }
 
-func (e *Engine) prepareDeliveryLocked(parent context.Context) (*delivery, time.Duration) {
-	if parent.Err() != nil {
+func (e *Engine) prepareDeliveryLocked(parent context.Context, now time.Time) (*delivery, time.Duration) {
+	if parent.Err() != nil || (e.store != nil && !e.store.sender) {
 		return nil, 0
 	}
-	now := e.now()
 	e.evaluateLocked(now)
 	if now.Before(e.webhookNotBefore) {
 		return nil, e.webhookNotBefore.Sub(now)
@@ -116,14 +126,17 @@ func (e *Engine) prepareDeliveryLocked(parent context.Context) (*delivery, time.
 			}
 			continue
 		}
-		if s.pending != nil {
+		reconcile := s.pending != nil && s.pending.Reconcile
+		if s.pending != nil && !reconcile {
 			return e.startDelivery(parent, id, s), 0
 		}
+		// Either status may have arrived last. Rebuild a correction from
+		// current state, including on retry after another transition.
 		status := ""
 		switch {
-		case s.status == "down" && !s.notifiedDown:
+		case s.status == "down" && (reconcile || !s.notifiedDown):
 			status = "down"
-		case (s.status == "up" || s.status == "grace") && s.notifiedDown:
+		case (s.status == "up" || s.status == "grace") && (reconcile || s.notifiedDown):
 			status = "up"
 		default:
 			continue
@@ -149,7 +162,7 @@ func (e *Engine) prepareDeliveryLocked(parent context.Context) (*delivery, time.
 			s.failedRevision = s.revision
 			continue
 		}
-		s.pending = &pendingDelivery{ID: rand.Text(), Revision: s.revision, Status: status, Body: body}
+		s.pending = &pendingDelivery{Revision: s.revision, Status: status, Body: body, Reconcile: reconcile}
 		return e.startDelivery(parent, id, s), 0
 	}
 	if earliest.IsZero() {
@@ -159,9 +172,20 @@ func (e *Engine) prepareDeliveryLocked(parent context.Context) (*delivery, time.
 }
 
 func (e *Engine) startDelivery(parent context.Context, id string, s *checkState) *delivery {
+	// During a rolling shutdown, drain the current HTTP request under the
+	// client timeout and commit its result before releasing the sender lock.
+	if e.store != nil {
+		parent = context.WithoutCancel(parent)
+	}
 	requestCtx, cancel := context.WithCancel(parent)
 	p := s.pending
-	d := &delivery{cancel: cancel, ctx: requestCtx, checkID: id, incarnation: s.incarnation, token: p.ID, revision: p.Revision, status: p.Status, url: e.webhook.URL, body: p.Body}
+	// Keep the same recipient across attempts, recoveries and new outages.
+	// Reload resets it when notifications stop or the webhook changes.
+	if s.recipientID == "" {
+		s.recipientID = rand.Text()
+	}
+	p.ID = rand.Text()
+	d := &delivery{cancel: cancel, ctx: requestCtx, checkID: id, token: p.ID, recipientID: s.recipientID, revision: p.Revision, status: p.Status, url: e.webhook.URL, body: p.Body}
 	s.flight = d
 	return d
 }
@@ -185,55 +209,90 @@ func deliverWebhook(client *http.Client, d *delivery) (status int, retryAfter st
 
 func (e *Engine) finishDelivery(d *delivery, status int, retryAfter string, requestErr error) error {
 	e.mu.Lock()
+	attempt := e.now()
 	if d.completedAt.IsZero() {
-		d.completedAt = e.now()
+		d.completedAt = attempt
 	}
+	elapsed := attempt.Sub(d.completedAt)
 	e.mu.Unlock()
-	return e.transact(context.Background(), func() { e.finishDeliveryLocked(d, status, retryAfter, requestErr) })
+	return e.transact(context.Background(), nil, func(now time.Time) {
+		// Measure time spent retrying the acknowledgement locally, keeping
+		// persisted retry deadlines on the same clock as the next sender.
+		e.finishDeliveryLocked(d, status, retryAfter, requestErr, now.Add(-elapsed))
+	})
 }
 
-func (e *Engine) finishDeliveryLocked(d *delivery, status int, retryAfter string, requestErr error) {
+func (e *Engine) finishDeliveryLocked(d *delivery, status int, retryAfter string, requestErr error, completedAt time.Time) {
 	retryable := requestErr != nil || status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
 	receiverDelay := time.Duration(-1)
 	// Receiver-level feedback survives removal of the originating check. Ignore
 	// responses from a previous URL and cancellations without an HTTP response.
 	if retryable && requestErr == nil && e.webhook != nil && e.webhook.URL == d.url {
-		receiverDelay = retryAfterDelay(retryAfter, d.completedAt)
+		receiverDelay = retryAfterDelay(retryAfter, completedAt)
 		if receiverDelay >= 0 {
-			if deadline := d.completedAt.Add(receiverDelay); deadline.After(e.webhookNotBefore) {
+			if deadline := completedAt.Add(receiverDelay); deadline.After(e.webhookNotBefore) {
 				e.webhookNotBefore = deadline
 			}
 		}
 	}
 	s := e.checks[d.checkID]
-	if s == nil || s.incarnation != d.incarnation || s.pending == nil || s.pending.ID != d.token {
+	if s == nil || s.recipientID != d.recipientID {
 		d.cancel()
 		return
 	}
-	wasCanceled := d.ctx.Err() != nil
-	isSuccess := requestErr == nil && status >= http.StatusOK && status < http.StatusMultipleChoices
-	s.flight = nil
-	if wasCanceled && !isSuccess {
+	if s.flight == d {
+		s.flight = nil
+	}
+	p := s.pending
+	if requestErr == nil && status >= http.StatusOK && status < http.StatusMultipleChoices {
+		switch {
+		case p == nil:
+			if s.notifiedDown == (d.status == "down") {
+				return
+			}
+			if d.revision != s.revision {
+				// The opposite status may already be acknowledged. An old
+				// success cannot confirm a new outage or recovery.
+				s.pending = &pendingDelivery{ID: d.token, Status: d.status, Body: d.body, Reconcile: true}
+				e.signal()
+				return
+			}
+		case p.Status != d.status:
+			// Acknowledgement order need not match arrival order. Invalidate
+			// the revision (which starts at one), but keep the attempt ID
+			// so a failure of the in-flight request is still handled.
+			p.Reconcile = true
+			p.Revision = 0
+			e.signal()
+			return
+		case p.Revision != d.revision || (p.Reconcile && p.ID != d.token):
+			// An older success cannot confirm a newer notification. If
+			// that attempt fails, the receiver still needs current state.
+			p.Reconcile = true
+			return
+		}
+		s.pending = nil
+		s.deliveryError = ""
+		s.attempts = 0
+		s.nextAttempt = time.Time{}
+		s.failedRevision = 0
+		s.notifiedDown = d.status == "down"
+		e.signal()
+		return
+	}
+
+	// Only the latest attempt can fail the notification.
+	if p == nil || p.ID != d.token {
+		return
+	}
+	if d.ctx.Err() != nil {
 		// Shutdown cancellation is not a delivery failure. A future worker can
 		// resume this state; a reload has already detached the flight above.
 		e.signal()
 		return
 	}
-	s.pending = nil
-	if isSuccess {
-		s.deliveryError = ""
-		s.attempts = 0
-		s.nextAttempt = time.Time{}
-		s.failedRevision = 0
-		if d.status == "down" {
-			// Record the delivered status even if revision changed during the
-			// request. The worker will then deliver recovery from current state.
-			s.notifiedDown = true
-		} else {
-			s.notifiedDown = false
-		}
-		e.signal()
-		return
+	if !p.Reconcile {
+		s.pending = nil
 	}
 
 	if retryable {
@@ -253,7 +312,7 @@ func (e *Engine) finishDeliveryLocked(d *delivery, status int, retryAfter string
 		} else {
 			s.deliveryError = "webhook request failed; retry scheduled"
 		}
-		s.nextAttempt = d.completedAt.Add(delay)
+		s.nextAttempt = completedAt.Add(delay)
 		e.signal()
 		return
 	}

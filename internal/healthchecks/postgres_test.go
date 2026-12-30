@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -208,67 +209,69 @@ func postgresOnlyCheck(t *testing.T, e *Engine) CheckView {
 	return checks[0]
 }
 
+func (e *postgresTestEngine) databaseTime(t *testing.T) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := e.store.conn.QueryRow(context.Background(), "SELECT clock_timestamp()").Scan(&now); err != nil {
+		t.Fatal(err)
+	}
+	return now
+}
+
 func TestPostgresRestartPersistsCheckAndWebhookRetryState(t *testing.T) {
 	fixture := newPostgresFixture(t)
 	id := postgresTestUUID(t)
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	config := postgresConfig(id, "24h", "1m", true, false, "https://example.test/hook")
 
-	first := fixture.open(t, config, func() time.Time { return now })
+	first := fixture.open(t, config, time.Now)
 	postgresPing(t, first.Engine, id, Input{Kind: "success"})
-	due := postgresOnlyCheck(t, first.Engine).NextDue
-	now = now.Add(23*time.Hour + 45*time.Second)
 	postgresPing(t, first.Engine, id, Input{Kind: "start", RID: "run-42"})
+	before := postgresOnlyCheck(t, first.Engine)
 	first.close(t)
 
-	second := fixture.open(t, config, func() time.Time { return now })
+	second := fixture.open(t, config, time.Now)
 	view := postgresOnlyCheck(t, second.Engine)
-	if view.Status != "up" || !view.LastSuccess.Equal(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)) || !view.NextDue.Equal(due) {
-		t.Fatalf("restart reset the long check interval: %+v, want due %s", view, due)
+	if view.Status != "up" || !view.LastSuccess.Equal(before.LastSuccess) || !view.NextDue.Equal(before.LastSuccess.Add(24*time.Hour)) {
+		t.Fatalf("restart reset the long check interval: %+v, want due %s", view, before.NextDue)
 	}
-	if !view.Started.Equal(now) {
-		t.Fatalf("restart lost the active run start: got %s, want %s", view.Started, now)
+	if view.Started.IsZero() || !view.Started.Equal(before.Started) {
+		t.Fatalf("restart lost the active run start: got %s, want %s", view.Started, before.Started)
 	}
-	now = now.Add(45 * time.Second)
 	postgresPing(t, second.Engine, id, Input{Kind: "success", RID: "run-42"})
 	view = postgresOnlyCheck(t, second.Engine)
-	if view.Duration == nil || *view.Duration != 45*time.Second {
+	if view.Duration == nil || *view.Duration != view.LastSuccess.Sub(before.Started) {
 		t.Fatalf("RID completion after restart lost its duration: %+v", view)
 	}
 	postgresPing(t, second.Engine, id, Input{Kind: "fail"})
 	second.close(t)
 
-	third := fixture.open(t, config, func() time.Time { return now })
+	third := fixture.open(t, config, func() time.Time { return time.Now().Add(-time.Hour) })
 	if view := postgresOnlyCheck(t, third.Engine); view.Status != "down" {
 		t.Fatalf("restart lost explicit down state: %+v", view)
 	}
-	downDelivery, _ := third.prepareDelivery(context.Background())
-	if downDelivery == nil || downDelivery.status != "down" {
-		t.Fatal("down notification was not available")
+	downDelivery := waitForDelivery(t, third.Engine, "down")
+	if err := third.finishDelivery(downDelivery, 204, "", nil); err != nil {
+		t.Fatal(err)
 	}
-	third.finishDelivery(downDelivery, 204, "", nil)
 	postgresPing(t, third.Engine, id, Input{Kind: "success"})
 	recovery, _ := third.prepareDelivery(context.Background())
 	if recovery == nil || recovery.status != "up" {
 		t.Fatal("recovery notification was not available")
 	}
-	third.finishDelivery(recovery, 503, "120", nil)
+	earliest := third.databaseTime(t).Add(2 * time.Second)
+	if err := third.finishDelivery(recovery, 503, "2", nil); err != nil {
+		t.Fatal(err)
+	}
 	third.close(t)
 
-	now = now.Add(30 * time.Second)
-	fourth := fixture.open(t, config, func() time.Time { return now })
-	if next, wait := fourth.prepareDelivery(context.Background()); next != nil || wait != 90*time.Second {
-		if next != nil {
-			next.cancel()
-		}
-		t.Fatalf("restart bypassed the recovery Retry-After gate: delivery=%v wait=%s", next != nil, wait)
+	fourth := fixture.open(t, config, func() time.Time { return time.Now().Add(time.Hour) })
+	retry := waitForDelivery(t, fourth.Engine, "up")
+	if fourth.databaseTime(t).Before(earliest) {
+		t.Fatal("restart bypassed the recovery Retry-After gate")
 	}
-	now = now.Add(90 * time.Second)
-	retry, _ := fourth.prepareDelivery(context.Background())
-	if retry == nil || retry.status != "up" {
-		t.Fatal("recovery was not retried at the persisted deadline")
+	if err := fourth.finishDelivery(retry, 204, "", nil); err != nil {
+		t.Fatal(err)
 	}
-	fourth.finishDelivery(retry, 204, "", nil)
 	if next, _ := fourth.prepareDelivery(context.Background()); next != nil {
 		next.cancel()
 		t.Fatal("completed recovery was delivered again")
@@ -294,12 +297,9 @@ func TestPostgresReplaysCapturedPayloadAfterUnknownSendOutcome(t *testing.T) {
 
 	now = now.Add(20 * time.Second)
 	second := fixture.open(t, config, func() time.Time { return now })
-	replay, _ := second.prepareDelivery(context.Background())
-	if replay == nil || replay.status != "down" || replay.url != originalURL || !bytes.Equal(replay.body, originalBody) {
-		if replay != nil {
-			replay.cancel()
-		}
-		t.Fatalf("restart regenerated or lost the uncertain delivery: got=%+v, body equal=%v", replay, replay != nil && bytes.Equal(replay.body, originalBody))
+	replay := waitForDelivery(t, second.Engine, "down")
+	if replay.url != originalURL || !bytes.Equal(replay.body, originalBody) {
+		t.Fatal("restart changed the uncertain delivery's recipient or payload")
 	}
 	second.finishDelivery(replay, 204, "", nil)
 	second.close(t)
@@ -350,40 +350,42 @@ func TestPostgresRemovedAndReaddedCheckRejectsStaleCompletion(t *testing.T) {
 func TestPostgresPausedStateSurvivesRestartBeforeUnpause(t *testing.T) {
 	fixture := newPostgresFixture(t)
 	id := postgresTestUUID(t)
-	now := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
 	activeConfig := postgresConfig(id, "24h", "1m", false, false, "")
 	pausedConfig := postgresConfig(id, "24h", "1m", false, true, "")
-	first := fixture.open(t, activeConfig, func() time.Time { return now })
+	first := fixture.open(t, activeConfig, time.Now)
 	postgresPing(t, first.Engine, id, Input{Kind: "success"})
 	if err := first.Reload(parseTestConfig(t, pausedConfig)); err != nil {
 		t.Fatalf("pause check: %v", err)
 	}
 	first.close(t)
 
-	now = now.Add(48 * time.Hour)
-	second := fixture.open(t, pausedConfig, func() time.Time { return now })
+	second := fixture.open(t, pausedConfig, func() time.Time { return time.Now().Add(48 * time.Hour) })
 	if view := postgresOnlyCheck(t, second.Engine); view.Status != "paused" {
 		t.Fatalf("restart lost declared pause: %+v", view)
 	}
-	if err := second.Reload(parseTestConfig(t, activeConfig)); err != nil {
-		t.Fatalf("unpause check: %v", err)
-	}
+	earliest := second.databaseTime(t).Add(24 * time.Hour)
+	reloadAfterPeerExit(t, second.Engine, parseTestConfig(t, activeConfig))
 	view := postgresOnlyCheck(t, second.Engine)
-	if view.Status != "awaiting" || !view.LastSuccess.IsZero() || !view.NextDue.Equal(now.Add(24*time.Hour)) {
+	if view.Status != "awaiting" || !view.LastSuccess.IsZero() || view.NextDue.Before(earliest) || view.NextDue.After(second.databaseTime(t).Add(24*time.Hour)) {
 		t.Fatalf("unpause did not start a fresh observation period: %+v", view)
 	}
 	second.close(t)
 	fixture.assertLegacySentinel(t)
 }
 
-func TestPostgresEngineUsesSingleActiveLockAndPreservesOtherTables(t *testing.T) {
+func TestPostgresRejectsConflictingStartupAndPreservesOtherTables(t *testing.T) {
 	fixture := newPostgresFixture(t)
 	id := postgresTestUUID(t)
 	now := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
 	config := postgresConfig(id, "5m", "1m", false, false, "")
 	first := fixture.open(t, config, func() time.Time { return now })
-	if _, err := OpenEngine(context.Background(), parseTestConfig(t, config), func() time.Time { return now }, os.LookupEnv); err == nil {
-		t.Fatal("opened a second engine while the session lock was held")
+	other := postgresConfig(id, "1h", "1m", false, false, "")
+	instance, err := OpenEngine(context.Background(), parseTestConfig(t, other), func() time.Time { return now }, os.LookupEnv)
+	if instance != nil {
+		instance.Close()
+	}
+	if !errors.Is(err, errConfigConflict) {
+		t.Fatalf("expected a configuration conflict, got %v", err)
 	}
 	postgresPing(t, first.Engine, id, Input{Kind: "success"})
 	first.close(t)
@@ -393,4 +395,125 @@ func TestPostgresEngineUsesSingleActiveLockAndPreservesOtherTables(t *testing.T)
 	}
 	second.close(t)
 	fixture.assertLegacySentinel(t)
+}
+
+func TestPostgresRollingHandoff(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	id := postgresTestUUID(t)
+	config := postgresConfig(id, "5m", "1m", false, false, "")
+	first := fixture.open(t, config, func() time.Time { return time.Now().Add(-time.Hour) })
+	postgresPing(t, first.Engine, id, Input{Kind: "success"})
+	due := postgresOnlyCheck(t, first.Engine).LastSuccess.Add(5 * time.Minute)
+	postgresPing(t, first.Engine, id, Input{Kind: "fail"})
+	second := fixture.open(t, config, func() time.Time { return time.Now().Add(time.Hour) })
+	if got := postgresOnlyCheck(t, second.Engine); got.Status != "down" || !got.NextDue.Equal(due) {
+		t.Fatalf("new instance reset outage or deadline: %+v", got)
+	}
+	postgresPing(t, second.Engine, id, Input{Kind: "start", RID: "run"})
+	started := postgresOnlyCheck(t, second.Engine).Started
+	postgresPing(t, first.Engine, id, Input{Kind: "success", RID: "run"})
+	completed := postgresOnlyCheck(t, first.Engine)
+	if completed.Duration == nil || *completed.Duration < 0 || *completed.Duration != completed.LastSuccess.Sub(started) {
+		t.Errorf("duration across instances = %v", completed.Duration)
+	}
+	postgresPing(t, first.Engine, id, Input{Kind: "start", RID: "next"})
+	first.close(t)
+	got := postgresOnlyCheck(t, second.Engine)
+	if got.Status != "up" || got.Started.IsZero() || !got.LastSuccess.Equal(completed.LastSuccess) {
+		t.Fatalf("handoff lost completion or expired a fresh start: %+v", got)
+	}
+}
+
+func reloadAfterPeerExit(t *testing.T, e *Engine, config *Config) {
+	t.Helper()
+	// Closing the client socket can precede release of the backend's locks.
+	waitFor(t, "exclusive configuration lock", func() bool {
+		err := e.Reload(config)
+		if errors.Is(err, errConfigConflict) {
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return true
+	})
+}
+
+func waitForDelivery(t *testing.T, e *Engine, status string) *delivery {
+	t.Helper()
+	var d *delivery
+	waitFor(t, "sender takeover for "+status, func() bool {
+		d, _ = e.prepareDelivery(context.Background())
+		return d != nil
+	})
+	if d.status != status {
+		t.Fatalf("delivery = %s, want %s", d.status, status)
+	}
+	return d
+}
+
+func TestPostgresOverlapRejectsConflictingReload(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	config := postgresConfig(testUUID, "5m", "1m", false, false, "")
+	first := fixture.open(t, config, time.Now)
+	second := fixture.open(t, config, time.Now)
+	replacement := parseTestConfig(t, postgresConfig(postgresTestUUID(t), "5m", "1m", false, false, ""))
+	if err := second.Reload(replacement); !errors.Is(err, errConfigConflict) {
+		t.Fatalf("expected a configuration conflict, got %v", err)
+	}
+	postgresPing(t, first.Engine, testUUID, Input{Kind: "fail"})
+	if got := postgresOnlyCheck(t, second.Engine); got.Status != "down" {
+		t.Fatalf("conflicting configuration deleted state: %+v", got)
+	}
+	first.close(t)
+	reloadAfterPeerExit(t, second.Engine, replacement)
+}
+
+func TestPostgresOverlapSerializesWebhookDelivery(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	config := postgresConfig(testUUID, "5m", "1m", true, false, "https://example.test/hook")
+	first := fixture.open(t, config, time.Now)
+	second := fixture.open(t, config, time.Now)
+	postgresPing(t, first.Engine, testUUID, Input{Kind: "fail"})
+	ctx := context.Background()
+	down, _ := first.prepareDelivery(ctx)
+	if down == nil || down.status != "down" {
+		t.Fatal("missing outage delivery")
+	}
+	postgresPing(t, second.Engine, testUUID, Input{Kind: "success"})
+	if duplicate, _ := second.prepareDelivery(ctx); duplicate != nil {
+		t.Fatal("concurrent delivery of pending outage")
+	}
+	if err := first.finishDelivery(down, 204, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	first.close(t)
+	recovery := waitForDelivery(t, second.Engine, "up")
+	if err := second.finishDelivery(recovery, 204, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if next, _ := second.prepareDelivery(ctx); next != nil {
+		t.Fatal("duplicate after recovery")
+	}
+}
+
+func TestPostgresConcurrentHTTPPingsAcrossInstances(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	config := postgresConfig(testUUID, "5m", "1m", false, false, "")
+	first := fixture.open(t, config, time.Now)
+	second := fixture.open(t, config, time.Now)
+	// A success from another run must not clear the start, in either order.
+	path := "/ping/" + testUUID
+	started := make(chan int, 1)
+	go func() { started <- requestStatus(first.Engine, path+"/start?rid="+testUUID) }()
+	success := requestStatus(second.Engine, path+"?rid="+postgresTestUUID(t))
+	if start := <-started; start != 200 || success != 200 {
+		t.Fatalf("start=%d success=%d", start, success)
+	}
+	first.close(t)
+	second.close(t)
+	restarted := fixture.open(t, config, time.Now)
+	if got := postgresOnlyCheck(t, restarted.Engine); got.Started.IsZero() || got.LastSuccess.IsZero() {
+		t.Fatalf("lost an acknowledged ping: %+v", got)
+	}
 }

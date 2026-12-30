@@ -31,7 +31,8 @@ docker run --rm -p 127.0.0.1:8000:8000 \
   -v "$PWD:/config:ro" ghcr.io/zewelor/healthchecks-go:latest
 ```
 
-Open <http://localhost:8000/>. Run one instance; check state survives restarts, recent ping logs do not.
+Open <http://localhost:8000/>. Run one instance, with [temporary overlap for rolling upgrades](docs/reference.md#rolling-upgrades).
+Check state survives restarts. Recent ping history is local to each process.
 
 ## Environment variables
 

@@ -109,6 +109,28 @@ PostgreSQL needs a persistent session; transaction-mode connection poolers are u
 The container reads configuration as UID 65532. Mount the configuration directory for reloads;
 Kubernetes ConfigMap mounts must not use `subPath`.
 
+## Rolling upgrades
+
+Keep one replica. For an image-only update, two compatible processes can briefly share the same database
+and identical parsed configuration. Start the replacement, wait for `/api/v3/status/` to return 200,
+then send SIGTERM to the old process and let it exit. In Kubernetes, use `RollingUpdate` with
+`maxSurge: 1` and `maxUnavailable: 0`. Keep client retries for connection failures during routing changes.
+
+When upgrading from a release that requires exclusive database access, stop the old process before
+starting the new one (`Recreate`). Never overlap incompatible schemas. Downgrades are unsupported.
+Change configuration separately while one process is running. During overlap a different configuration
+fails startup or reload, and the watcher retries a rejected reload after the other process exits.
+
+Both instances serialize updates on the PostgreSQL runtime row, reading committed state before each operation.
+They use the PostgreSQL clock for ping times, deadlines, execution durations and webhook retries.
+Only the session holding the webhook lock sends notifications. On shutdown the sender finishes its
+current request and retries saving the result once if the database connection failed.
+The surviving worker checks for new work and lock availability every second when idle.
+If the sender loses its database session during an HTTP request, another worker can retry the
+pending notification even while the original request is in flight. Notifications can be duplicated or
+arrive out of order. When successful `down` and `up` deliveries overlap, the worker sends the current
+status again to the same recipient. This can repeat a notification the recipient already received.
+
 ## Testing
 
 The browser regression test requires `agent-browser` with Chromium installed:

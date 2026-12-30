@@ -68,7 +68,7 @@ type ServerView struct {
 }
 
 type checkState struct {
-	incarnation                             string
+	incarnation, recipientID                string
 	pending                                 *pendingDelivery
 	config                                  CheckConfig
 	observed                                time.Time
@@ -101,6 +101,7 @@ type Engine struct {
 	store                *postgresStore
 	applied              *Config
 	targetHash, bodyHash string
+	configHash           string
 	wake                 chan struct{}
 }
 
@@ -124,11 +125,10 @@ func (e *Engine) signal() {
 }
 
 func (e *Engine) Reload(c *Config) error {
-	return e.transact(context.Background(), func() { e.reloadLocked(c) })
+	return e.transact(context.Background(), c, nil)
 }
 
-func (e *Engine) reloadLocked(c *Config) {
-	now := e.now()
+func (e *Engine) reloadLocked(c *Config, now time.Time) {
 	checks := make(map[string]*checkState, len(c.Checks))
 	target, body := webhookHashes(c.Webhook)
 	webhookChanged := e.targetHash != target
@@ -162,6 +162,7 @@ func (e *Engine) reloadLocked(c *Config) {
 				}
 				s.notifiedDown = false
 				s.pending = nil
+				s.recipientID = ""
 			}
 			// A new payload supersedes old failures, while an in-flight success
 			// at the same recipient still counts as a delivered notification.
@@ -212,8 +213,8 @@ func (e *Engine) Ping(id string, in Input) (bool, error) {
 	found := false
 	var attrs []slog.Attr
 	mode := PingLogMetadata
-	err := e.transact(context.Background(), func() {
-		found = e.pingLocked(id, in)
+	err := e.transact(context.Background(), nil, func(now time.Time) {
+		found = e.pingLocked(id, in, now)
 		if found {
 			s := e.checks[id]
 			mode = e.pingLogMode
@@ -249,12 +250,11 @@ func (e *Engine) Ping(id string, in Input) (bool, error) {
 	return found, err
 }
 
-func (e *Engine) pingLocked(id string, in Input) bool {
+func (e *Engine) pingLocked(id string, in Input, now time.Time) bool {
 	s := e.checks[id]
 	if s == nil {
 		return false
 	}
-	now := e.now()
 	e.evaluateLocked(now)
 	var duration *time.Duration
 	if !s.config.Paused {
@@ -311,7 +311,7 @@ func (e *Engine) pingLocked(id string, in Input) bool {
 }
 
 func (e *Engine) Evaluate() error {
-	return e.transact(context.Background(), func() { e.evaluateLocked(e.now()) })
+	return e.transact(context.Background(), nil, e.evaluateLocked)
 }
 
 func (e *Engine) evaluateLocked(now time.Time) {

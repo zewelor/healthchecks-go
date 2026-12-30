@@ -19,26 +19,32 @@ import (
 const databaseTimeout = 5 * time.Second
 
 var (
+	errConfigConflict    = errors.New("cannot change configuration while another instance is active")
 	errDatabaseOwned     = errors.New("another healthchecks-go instance owns this database")
 	errUnsupportedSchema = errors.New("unsupported database schema version")
 )
 
-// One connection, serialized by Engine.mu, also owns the session advisory lock.
-// Losing it requires reacquiring ownership and reloading committed state.
+// Engine.mu serializes access to this session. A shared lock excludes legacy
+// single-instance servers and prevents configuration changes during overlap.
+const ownershipKey = "hashtextextended(current_database() || ':healthchecks_go', 0)"
+
 type postgresStore struct {
 	config *pgx.ConnConfig
 	conn   *pgx.Conn
+	sender bool
 }
 
 type pendingDelivery struct {
-	ID       string
-	Revision uint64
-	Status   string
-	Body     []byte
+	ID        string
+	Revision  uint64
+	Status    string
+	Body      []byte
+	Reconcile bool `json:",omitempty"`
 }
 
 type storedCheck struct {
 	Incarnation                                       string
+	RecipientID                                       string `json:",omitempty"`
 	Paused                                            bool
 	Observed, LastSuccess, LastPing, Started, NextDue time.Time
 	StartRID                                          string
@@ -53,8 +59,8 @@ type storedCheck struct {
 }
 
 type storedRuntime struct {
-	TargetHash, BodyHash string
-	WebhookNotBefore     time.Time
+	TargetHash, BodyHash, ConfigHash string
+	WebhookNotBefore                 time.Time
 }
 
 type storedState struct {
@@ -70,7 +76,7 @@ func OpenEngine(ctx context.Context, c *Config, now func() time.Time, lookup fun
 		return nil, err
 	}
 	e := &Engine{checks: make(map[string]*checkState), now: now, started: now(), wake: make(chan struct{}, 1), store: &postgresStore{config: config}}
-	if err := e.transact(ctx, func() { e.reloadLocked(c) }); err != nil {
+	if err := e.transact(ctx, c, nil); err != nil {
 		_ = e.Close()
 		return nil, err
 	}
@@ -113,26 +119,33 @@ func databaseConfig(lookup func(string) (string, bool)) (*pgx.ConnConfig, error)
 	return config, nil
 }
 
-func (s *postgresStore) begin(ctx context.Context) (pgx.Tx, bool, error) {
+func (s *postgresStore) begin(ctx context.Context) (pgx.Tx, error) {
 	fresh := s.conn == nil || s.conn.IsClosed()
 	if fresh {
 		conn, err := pgx.ConnectConfig(ctx, s.config)
 		if err != nil {
-			return nil, true, errors.New("cannot connect to PostgreSQL")
+			return nil, errors.New("cannot connect to PostgreSQL")
 		}
 		s.conn = conn
+		s.sender = false
 		var owned bool
-		err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended(current_database() || ':healthchecks_go', 0))`).Scan(&owned)
+		err = conn.QueryRow(ctx, `SELECT pg_try_advisory_lock_shared(`+ownershipKey+`)`).Scan(&owned)
 		if err != nil {
-			return nil, true, errors.New("cannot acquire PostgreSQL ownership lock")
+			return nil, errors.New("cannot acquire PostgreSQL ownership lock")
 		}
 		if !owned {
-			return nil, true, errDatabaseOwned
+			return nil, errDatabaseOwned
+		}
+	}
+	// Session locks stack, so only try again on standby or reconnect.
+	if !s.sender {
+		if err := s.conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended(current_database() || ':healthchecks_go:webhook', 0))`).Scan(&s.sender); err != nil {
+			return nil, err
 		}
 	}
 	tx, err := s.conn.Begin(ctx)
 	if err != nil {
-		return nil, fresh, errors.New("cannot begin state transaction")
+		return nil, errors.New("cannot begin state transaction")
 	}
 	if fresh {
 		// The application uses its own database and the standard public schema.
@@ -155,35 +168,41 @@ INSERT INTO public.runtime (id, version, state) VALUES (true, 1, '{}') ON CONFLI
 		}
 		if err != nil {
 			_ = tx.Rollback(ctx)
-			return nil, fresh, fmt.Errorf("cannot initialize database tables: %w", err)
+			return nil, fmt.Errorf("cannot initialize database tables: %w", err)
 		}
 	}
-	return tx, fresh, nil
+	return tx, nil
 }
 
 func (e *Engine) encodedState() storedState {
-	r, _ := json.Marshal(storedRuntime{e.targetHash, e.bodyHash, e.webhookNotBefore})
+	r, _ := json.Marshal(storedRuntime{e.targetHash, e.bodyHash, e.configHash, e.webhookNotBefore})
 	data := storedState{Runtime: r, Checks: make(map[string][]byte, len(e.checks))}
 	for id, s := range e.checks {
 		data.Checks[id], _ = json.Marshal(storedCheck{
-			Incarnation: s.incarnation, Paused: s.config.Paused, Observed: s.observed, LastSuccess: s.lastSuccess, LastPing: s.lastPing, Started: s.started, NextDue: s.nextDue, StartRID: s.startRID, Duration: s.duration, Status: s.status, Reason: s.reason, Down: s.down, NotifiedDown: s.notifiedDown, DeliveryError: s.deliveryError, Attempts: s.attempts, NextAttempt: s.nextAttempt, FailedRevision: s.failedRevision, Revision: s.revision, Pending: s.pending,
+			Incarnation: s.incarnation, RecipientID: s.recipientID, Paused: s.config.Paused, Observed: s.observed, LastSuccess: s.lastSuccess, LastPing: s.lastPing, Started: s.started, NextDue: s.nextDue, StartRID: s.startRID, Duration: s.duration, Status: s.status, Reason: s.reason, Down: s.down, NotifiedDown: s.notifiedDown, DeliveryError: s.deliveryError, Attempts: s.attempts, NextAttempt: s.nextAttempt, FailedRevision: s.failedRevision, Revision: s.revision, Pending: s.pending,
 		})
 	}
 	return data
 }
 
-func (e *Engine) restore(ctx context.Context, tx pgx.Tx) error {
+func (e *Engine) restore(ctx context.Context, tx pgx.Tx) (time.Time, error) {
 	var raw []byte
 	var runtime storedRuntime
-	if err := tx.QueryRow(ctx, `SELECT state FROM public.runtime WHERE id = true FOR UPDATE`).Scan(&raw); err != nil {
-		return err
+	// Read the database clock after acquiring the row lock. Transaction
+	// start time can predate a ping committed while we waited for the lock.
+	var now time.Time
+	if err := tx.QueryRow(ctx, `
+SELECT state, clock_timestamp()
+FROM (SELECT state FROM public.runtime WHERE id = true FOR UPDATE) AS locked`).Scan(&raw, &now); err != nil {
+		return time.Time{}, err
 	}
 	if err := json.Unmarshal(raw, &runtime); err != nil {
-		return err
+		return time.Time{}, err
 	}
-	rows, err := tx.Query(ctx, `SELECT uuid, state FROM public.check_state FOR UPDATE`)
+	// All writers already hold the runtime row lock.
+	rows, err := tx.Query(ctx, `SELECT uuid, state FROM public.check_state`)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	defer rows.Close()
 	checks := make(map[string]*checkState)
@@ -191,31 +210,39 @@ func (e *Engine) restore(ctx context.Context, tx pgx.Tx) error {
 		var id string
 		var data []byte
 		if err := rows.Scan(&id, &data); err != nil {
-			return err
+			return time.Time{}, err
 		}
 		var s storedCheck
 		if err := json.Unmarshal(data, &s); err != nil {
-			return err
+			return time.Time{}, err
 		}
 		if !uuidPattern.MatchString(id) || s.Incarnation == "" || s.Revision == 0 || s.Observed.IsZero() ||
 			(s.Pending != nil && (s.Pending.ID == "" || (s.Pending.Status != "down" && s.Pending.Status != "up") || !json.Valid(s.Pending.Body))) {
-			return errors.New("invalid persisted check state")
+			return time.Time{}, errors.New("invalid persisted check state")
 		}
-		current := &checkState{incarnation: s.Incarnation, config: CheckConfig{Paused: s.Paused}, observed: s.Observed, lastSuccess: s.LastSuccess, lastPing: s.LastPing, started: s.Started, nextDue: s.NextDue, startRID: s.StartRID, duration: s.Duration, status: s.Status, reason: s.Reason, down: s.Down, notifiedDown: s.NotifiedDown, deliveryError: s.DeliveryError, attempts: s.Attempts, nextAttempt: s.NextAttempt, failedRevision: s.FailedRevision, revision: s.Revision, pending: s.Pending}
+		current := &checkState{incarnation: s.Incarnation, recipientID: s.RecipientID, config: CheckConfig{Paused: s.Paused}, observed: s.Observed, lastSuccess: s.LastSuccess, lastPing: s.LastPing, started: s.Started, nextDue: s.NextDue, startRID: s.StartRID, duration: s.Duration, status: s.Status, reason: s.Reason, down: s.Down, notifiedDown: s.NotifiedDown, deliveryError: s.DeliveryError, attempts: s.Attempts, nextAttempt: s.NextAttempt, failedRevision: s.FailedRevision, revision: s.Revision, pending: s.Pending}
 		if old := e.checks[id]; old != nil && old.incarnation == s.Incarnation {
-			current.history = old.history
-			if old.flight != nil && s.Pending != nil && old.flight.token == s.Pending.ID {
+			current.history = append([]Event(nil), old.history...)
+			if old.flight != nil && old.flight.recipientID == s.RecipientID {
 				current.flight = old.flight
 			}
 		}
 		checks[id] = current
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return time.Time{}, err
+	}
+	if e.applied != nil {
+		for _, definition := range e.applied.Checks {
+			if current := checks[definition.UUID]; current != nil {
+				definition.Paused = current.config.Paused
+				current.config = definition
+			}
+		}
 	}
 	e.checks = checks
-	e.targetHash, e.bodyHash, e.webhookNotBefore = runtime.TargetHash, runtime.BodyHash, runtime.WebhookNotBefore
-	return nil
+	e.targetHash, e.bodyHash, e.configHash, e.webhookNotBefore = runtime.TargetHash, runtime.BodyHash, runtime.ConfigHash, runtime.WebhookNotBefore
+	return now.UTC(), nil
 }
 
 func saveState(ctx context.Context, tx pgx.Tx, before, after storedState) error {
@@ -264,35 +291,42 @@ func cancelDetached(before, after map[string]*checkState) {
 // transact serializes local changes and publishes them only after COMMIT.
 // On any database error the old view is restored and the connection discarded;
 // the next operation must read PostgreSQL, including after an uncertain COMMIT.
-func (e *Engine) transact(parent context.Context, mutate func()) error {
+func (e *Engine) transact(parent context.Context, config *Config, mutate func(time.Time)) error {
+	if config != nil {
+		mutate = func(now time.Time) { e.reloadLocked(config, now) }
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	oldChecks := e.checks
 	if e.store == nil {
 		// In-memory engines use the same mutation and cancellation rules.
 		oldFlights := cloneChecks(e.checks)
-		mutate()
+		mutate(e.now())
 		cancelDetached(oldFlights, e.checks)
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, databaseTimeout)
 	defer cancel()
-	e.checks = cloneChecks(oldChecks)
-	oldRuntime := storedRuntime{e.targetHash, e.bodyHash, e.webhookNotBefore}
+	oldRuntime := storedRuntime{e.targetHash, e.bodyHash, e.configHash, e.webhookNotBefore}
 	oldConfig, oldURL, oldWebhook, oldReloadError := e.applied, e.publicURL, e.webhook, e.reloadError
-	tx, fresh, err := e.store.begin(ctx)
+	tx, err := e.store.begin(ctx)
 	if err == nil {
 		defer tx.Rollback(ctx)
-		if fresh {
-			err = e.restore(ctx, tx)
-		}
-		if err == nil {
+		// Lock runtime before reading any check. A peer may have committed
+		// a ping, deadline transition or delivery since our last operation.
+		var now time.Time
+		if now, err = e.restore(ctx, tx); err == nil {
 			before := e.encodedState()
-			if fresh && e.applied != nil {
-				e.reloadLocked(e.applied)
+			if config != nil {
+				err = e.validateConfig(ctx, tx, config)
+			} else if oldRuntime.ConfigHash != e.configHash {
+				// Our session was lost and another instance changed the YAML.
+				err = errConfigConflict
 			}
-			mutate()
-			err = saveState(ctx, tx, before, e.encodedState())
+			if err == nil {
+				mutate(now)
+				err = saveState(ctx, tx, before, e.encodedState())
+			}
 			if err == nil {
 				err = tx.Commit(ctx)
 			}
@@ -301,8 +335,11 @@ func (e *Engine) transact(parent context.Context, mutate func()) error {
 	if err != nil {
 		cancelDetached(e.checks, oldChecks)
 		e.checks = oldChecks
-		e.targetHash, e.bodyHash, e.webhookNotBefore = oldRuntime.TargetHash, oldRuntime.BodyHash, oldRuntime.WebhookNotBefore
+		e.targetHash, e.bodyHash, e.configHash, e.webhookNotBefore = oldRuntime.TargetHash, oldRuntime.BodyHash, oldRuntime.ConfigHash, oldRuntime.WebhookNotBefore
 		e.applied, e.publicURL, e.webhook, e.reloadError = oldConfig, oldURL, oldWebhook, oldReloadError
+		if config != nil && errors.Is(err, errConfigConflict) {
+			return err
+		}
 		e.store.disconnect()
 		e.storageError = "PostgreSQL state is unavailable; changes are not being accepted"
 		// Do not include driver errors here: connection errors can expose passwords.
@@ -313,8 +350,30 @@ func (e *Engine) transact(parent context.Context, mutate func()) error {
 	return nil
 }
 
+// Only a sole session may reconcile different definitions. Store a digest
+// of the parsed configuration, never its raw contents.
+func (e *Engine) validateConfig(ctx context.Context, tx pgx.Tx, config *Config) error {
+	data, err := json.Marshal(config)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(data)
+	hash := hex.EncodeToString(sum[:])
+	if hash != e.configHash {
+		var exclusive bool
+		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(`+ownershipKey+`)`).Scan(&exclusive); err != nil {
+			return err
+		}
+		if !exclusive {
+			return errConfigConflict
+		}
+		e.configHash = hash
+	}
+	return nil
+}
+
 func safeDatabaseError(err error) error {
-	if errors.Is(err, errDatabaseOwned) || errors.Is(err, errUnsupportedSchema) {
+	if errors.Is(err, errConfigConflict) || errors.Is(err, errDatabaseOwned) || errors.Is(err, errUnsupportedSchema) {
 		return err
 	}
 	var databaseError *pgconn.PgError
@@ -347,7 +406,7 @@ func (e *Engine) Close() error {
 	return nil
 }
 
-func (e *Engine) Ready() error { return e.transact(context.Background(), func() {}) }
+func (e *Engine) Ready() error { return e.transact(context.Background(), nil, func(time.Time) {}) }
 
 func webhookHashes(w *WebhookConfig) (string, string) {
 	if w == nil {
