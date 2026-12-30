@@ -8,6 +8,10 @@ Keep the verdict independent of dashboard refreshes and webhook delivery.
 ## Design principles
 
 - Keep the service small and easy to self-host.
+- Keep job execution independent of ping delivery. Preserve the job's
+  exit status and report unconfirmed delivery separately. If reporting
+  fails, retry only the ping. Acknowledge a ping only after its effect
+  on monitoring state is durable.
 - Support GitOps by keeping check configuration declarative in YAML.
   Job authors must define each check explicitly. CI may only validate
   and combine those definitions. Never infer checks from CronJob labels
