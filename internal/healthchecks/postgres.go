@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,9 +31,55 @@ var (
 const ownershipKey = "hashtextextended(current_database() || ':healthchecks_go', 0)"
 
 type postgresStore struct {
-	config *pgx.ConnConfig
-	conn   *pgx.Conn
-	sender bool
+	config    *pgx.ConnConfig
+	conn      *pgx.Conn
+	sender    bool
+	listening atomic.Bool
+}
+
+// LISTEN needs its own session because waiting on the state connection
+// would block pings. Notifications are hints only. Re-read state after every
+// subscription and poll once per second whenever disconnected.
+func (e *Engine) listenForChanges(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := e.listen(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Error("PostgreSQL change listener failed, polling until reconnected", "error", safeDatabaseError(err))
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (e *Engine) listen(ctx context.Context) error {
+	setup, cancel := context.WithTimeout(ctx, databaseTimeout)
+	defer cancel()
+	conn, err := pgx.ConnectConfig(setup, e.store.config)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		closeCtx, stop := context.WithTimeout(context.Background(), time.Second)
+		defer stop()
+		_ = conn.Close(closeCtx)
+	}()
+	if _, err := conn.Exec(setup, "LISTEN healthchecks_changed"); err != nil {
+		return err
+	}
+	e.store.listening.Store(true)
+	defer func() {
+		e.store.listening.Store(false)
+		e.signal()
+	}()
+	for {
+		e.signal()
+		if _, err := conn.WaitForNotification(ctx); err != nil {
+			return err
+		}
+	}
 }
 
 type pendingDelivery struct {
@@ -245,8 +293,10 @@ FROM (SELECT state FROM public.runtime WHERE id = true FOR UPDATE) AS locked`).S
 	return now.UTC(), nil
 }
 
-func saveState(ctx context.Context, tx pgx.Tx, before, after storedState) error {
+func (s *postgresStore) saveState(ctx context.Context, tx pgx.Tx, before, after storedState) error {
+	changed := false
 	if !bytes.Equal(before.Runtime, after.Runtime) {
+		changed = true
 		if _, err := tx.Exec(ctx, `UPDATE public.runtime SET state = $1 WHERE id = true`, after.Runtime); err != nil {
 			return err
 		}
@@ -255,16 +305,22 @@ func saveState(ctx context.Context, tx pgx.Tx, before, after storedState) error 
 		if bytes.Equal(before.Checks[id], data) {
 			continue
 		}
+		changed = true
 		if _, err := tx.Exec(ctx, `INSERT INTO public.check_state (uuid, state) VALUES ($1, $2) ON CONFLICT (uuid) DO UPDATE SET state = EXCLUDED.state`, id, data); err != nil {
 			return err
 		}
 	}
 	for id := range before.Checks {
 		if _, exists := after.Checks[id]; !exists {
+			changed = true
 			if _, err := tx.Exec(ctx, `DELETE FROM public.check_state WHERE uuid = $1`, id); err != nil {
 				return err
 			}
 		}
+	}
+	if changed && !s.sender {
+		_, err := tx.Exec(ctx, "NOTIFY healthchecks_changed")
+		return err
 	}
 	return nil
 }
@@ -325,7 +381,7 @@ func (e *Engine) transact(parent context.Context, config *Config, mutate func(ti
 			}
 			if err == nil {
 				mutate(now)
-				err = saveState(ctx, tx, before, e.encodedState())
+				err = e.store.saveState(ctx, tx, before, e.encodedState())
 			}
 			if err == nil {
 				err = tx.Commit(ctx)

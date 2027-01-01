@@ -738,9 +738,17 @@ func TestPostgresLateOutageDuringSenderShutdown(t *testing.T) {
 	first := fixture.open(t, config, time.Now)
 	t.Setenv("DB_PORT", port)
 	second := fixture.open(t, config, time.Now)
-	cancel, done := startWebhookWorker(t, first.Engine)
-	defer func() { cancel(); unblock(); <-done }()
+	// Run only the in-flight delivery. A listener disconnect or a scheduled
+	// evaluation would otherwise discover the dead session before the ACK.
 	postgresPing(t, first.Engine, testUUID, Input{Kind: "fail"})
+	pending := waitForDelivery(t, first.Engine, "down")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		first.sendDelivery(ctx, receiver.Client(), pending)
+	}()
+	defer func() { cancel(); unblock(); <-done }()
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
@@ -781,4 +789,217 @@ func TestPostgresLateOutageDuringSenderShutdown(t *testing.T) {
 	if next, _ := second.prepareDelivery(context.Background()); next != nil {
 		t.Fatal("duplicate after corrective recovery")
 	}
+}
+
+func webhookStatusReceiver(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	events := make(chan string, 4)
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event WebhookEvent
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		events <- event.Status
+		w.WriteHeader(204)
+	}))
+	t.Cleanup(receiver.Close)
+	return receiver.URL, events
+}
+
+func TestPostgresSleepingSenderRechecksLostPingCommit(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	proxy := newDatabaseProxy(t)
+	url, events := webhookStatusReceiver(t)
+	config := postgresConfig(testUUID, "24h", "1m", true, false, url)
+	sender := fixture.open(t, config, time.Now)
+	cancel, done := startWebhookWorker(t, sender.Engine)
+	defer func() { cancel(); <-done }()
+	waitFor(t, "initial LISTEN", sender.store.listening.Load)
+	time.Sleep(150 * time.Millisecond)
+
+	// Drop only the state connection's COMMIT reply. The listener remains
+	// connected, and no dashboard read or retry should be needed to alert.
+	proxy.loseCommit.Store(true)
+	if got := requestStatus(sender.Engine, "/ping/"+testUUID+"/fail"); got != 503 || proxy.loseCommit.Load() {
+		t.Fatalf("expected a lost COMMIT response and HTTP 503, got %d", got)
+	}
+	if got := receiveWebhookStatus(t, events); got != "down" {
+		t.Fatalf("notification=%s, want down", got)
+	}
+}
+
+func TestPostgresDeadlineExpiresDuringEvaluation(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	url, events := webhookStatusReceiver(t)
+	config := postgresConfig(testUUID, "1s", "2s", true, false, url)
+	sender := fixture.open(t, config, time.Now)
+	cancel, done := startWebhookWorker(t, sender.Engine)
+	defer func() { cancel(); <-done }()
+	ctx := t.Context()
+	admin, err := pgx.Connect(ctx, fixture.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(ctx)
+	waitFor(t, "initial LISTEN", sender.store.listening.Load)
+	time.Sleep(150 * time.Millisecond)
+
+	// At the start of grace, block the check read after the worker has
+	// sampled the database clock. Release it after grace has expired.
+	if _, err := admin.Exec(ctx, "BEGIN; LOCK public.check_state IN ACCESS EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "worker blocked reading checks", func() bool {
+		var blocked bool
+		if err := admin.QueryRow(ctx, "SELECT EXISTS (SELECT FROM pg_locks WHERE relation = 'public.check_state'::regclass AND NOT granted)").Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		return blocked
+	})
+	time.Sleep(2100 * time.Millisecond)
+	released := time.Now()
+	if _, err := admin.Exec(ctx, "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	if got := receiveWebhookStatus(t, events); got != "down" {
+		t.Fatalf("notification=%s, want down", got)
+	}
+	if delay := time.Since(released); delay > time.Second {
+		t.Fatalf("overdue notification took %s after releasing the read", delay)
+	}
+}
+
+func TestPostgresSleepingSenderDeliversPeerTransitions(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	url, events := webhookStatusReceiver(t)
+	config := postgresConfig(testUUID, "24h", "1m", true, false, url)
+	sender := fixture.open(t, config, time.Now)
+	// Keep the state session direct and route only the new listener through
+	// the proxy. The replacement joins after the sender has gone idle.
+	session := sender.store.conn
+	port := os.Getenv("DB_PORT")
+	proxy := newDatabaseProxy(t)
+	listenerConfig, err := databaseConfig(os.LookupEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.store.config = listenerConfig
+	t.Setenv("DB_PORT", port)
+	logs := capturePingLogs(t, slog.LevelError)
+	cancel, done := startWebhookWorker(t, sender.Engine)
+	defer func() { cancel(); <-done }()
+	waitFor(t, "initial LISTEN", sender.store.listening.Load)
+	time.Sleep(150 * time.Millisecond)
+	peer := fixture.open(t, config, time.Now)
+	transition := func(kind, want string) {
+		t.Helper()
+		start := time.Now()
+		postgresPing(t, peer.Engine, testUUID, Input{Kind: kind})
+		if got := receiveWebhookStatus(t, events); got != want {
+			t.Fatalf("notification=%s, want %s", got, want)
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("%s delivery exceeded one polling interval plus slack: %s", want, elapsed)
+		}
+		waitFor(t, want+" acknowledgement", func() bool {
+			sender.mu.Lock()
+			defer sender.mu.Unlock()
+			return sender.checks[testUUID].notifiedDown == (want == "down")
+		})
+	}
+	transition("fail", "down")
+	proxy.block(true)
+	waitFor(t, "detected listener disconnect", func() bool { return !sender.store.listening.Load() })
+	time.Sleep(150 * time.Millisecond)
+	transition("success", "up")
+	time.Sleep(150 * time.Millisecond)
+	transition("fail", "down")
+	proxy.block(false)
+	waitFor(t, "automatic LISTEN after reconnect", sender.store.listening.Load)
+	time.Sleep(150 * time.Millisecond)
+	transition("success", "up")
+	cancel()
+	<-done
+	if sender.store.conn != session || !sender.store.sender || sender.Info().StorageError != "" {
+		t.Fatal("listener outage disrupted the sender session")
+	}
+	if !strings.Contains(logs.String(), "PostgreSQL change listener failed") {
+		t.Fatalf("listener outage was not logged: %s", logs)
+	}
+}
+
+func TestPostgresBusyEvaluationRetainsSenderDuringShutdown(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	config := postgresConfig(testUUID, "24h", "1m", true, false, "https://example.test/hook")
+	sender := fixture.open(t, config, time.Now)
+	peer := fixture.open(t, config, time.Now)
+	postgresPing(t, sender.Engine, testUUID, Input{Kind: "fail"})
+	pending := waitForDelivery(t, sender.Engine, "down")
+
+	// Shutdown may arrive after the worker starts a busy iteration but
+	// before its evaluation obtains the engine mutex.
+	session := sender.store.conn
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	sender.prepareScheduledDelivery(ctx, true)
+	if err := sender.Info().StorageError; err != "" {
+		t.Fatalf("busy evaluation failed during shutdown: %s", err)
+	}
+	if sender.store.conn != session || !sender.store.sender {
+		t.Fatal("busy evaluation lost the original sender session")
+	}
+	if err := session.Ping(t.Context()); err != nil {
+		t.Fatalf("sender session is no longer live: %v", err)
+	}
+	duplicate, _ := peer.prepareDelivery(t.Context())
+	if err := peer.Info().StorageError; err != "" {
+		t.Fatalf("peer could not check for delivery: %s", err)
+	}
+	if peer.store.sender || duplicate != nil {
+		t.Fatal("peer acquired the sender lock or replayed an in-flight notification during shutdown")
+	}
+	acknowledgeWebhook(t, sender.Engine, pending)
+}
+
+func TestPostgresEvaluationWriteFailureRespectsBackoff(t *testing.T) {
+	fixture := newPostgresFixture(t)
+	config := postgresConfig(testUUID, "50ms", "50ms", false, false, "")
+	sender := fixture.open(t, config, time.Now)
+	standby := fixture.open(t, config, time.Now)
+	if !sender.store.sender || standby.store.sender {
+		t.Fatalf("unexpected roles: sender=%v standby=%v", sender.store.sender, standby.store.sender)
+	}
+	admin, err := pgx.Connect(t.Context(), fixture.dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Close(t.Context())
+	if _, err := admin.Exec(t.Context(), `ALTER TABLE public.check_state ADD CONSTRAINT reject_eval CHECK (false) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = admin.Exec(t.Context(), `ALTER TABLE public.check_state DROP CONSTRAINT IF EXISTS reject_eval`)
+	}()
+
+	time.Sleep(150 * time.Millisecond)
+
+	checkBackoff := func(name string, e *postgresTestEngine) {
+		t.Helper()
+		logs := capturePingLogs(t, slog.LevelError)
+		cancel, done := startWebhookWorker(t, e.Engine)
+		waitFor(t, name+" initial LISTEN", e.store.listening.Load)
+		time.Sleep(400 * time.Millisecond)
+		cancel()
+		<-done
+		got := strings.Count(logs.String(), "State evaluation failed")
+		if got == 0 || got > 2 {
+			t.Fatalf("%s logged %d evaluation failures in 400ms (want 1 or 2)", name, got)
+		}
+	}
+
+	// Test standby first while sender still holds the advisory lock.
+	checkBackoff("standby", standby)
+	checkBackoff("sender", sender)
 }

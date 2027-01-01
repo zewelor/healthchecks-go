@@ -125,7 +125,11 @@ func (e *Engine) signal() {
 }
 
 func (e *Engine) Reload(c *Config) error {
-	return e.transact(context.Background(), c, nil)
+	if err := e.transact(context.Background(), c, nil); err != nil {
+		return err
+	}
+	e.signal()
+	return nil
 }
 
 func (e *Engine) reloadLocked(c *Config, now time.Time) {
@@ -186,7 +190,6 @@ func (e *Engine) reloadLocked(c *Config, now time.Time) {
 	e.applied = c
 	e.reloadError = ""
 	e.evaluateLocked(now)
-	e.signal()
 }
 
 func (e *Engine) SetReloadError(message string) {
@@ -242,6 +245,11 @@ func (e *Engine) Ping(id string, in Input) (bool, error) {
 			}
 		}
 	})
+	if found {
+		// A lost COMMIT reply can leave a durable change even when the
+		// caller must retry. Wake the sender to reread PostgreSQL.
+		e.signal()
+	}
 	if err != nil {
 		slog.Error("Ping could not be saved", "error", err)
 	} else if found && mode != PingLogOff {
@@ -306,15 +314,24 @@ func (e *Engine) pingLocked(id string, in Input, now time.Time) bool {
 		s.history = append(s.history, event)
 	}
 	e.evaluateLocked(now)
-	e.signal()
 	return true
 }
 
 func (e *Engine) Evaluate() error {
-	return e.transact(context.Background(), nil, e.evaluateLocked)
+	changed := false
+	if err := e.transact(context.Background(), nil, func(now time.Time) {
+		changed = e.evaluateLocked(now)
+	}); err != nil {
+		return err
+	}
+	if changed {
+		e.signal()
+	}
+	return nil
 }
 
-func (e *Engine) evaluateLocked(now time.Time) {
+func (e *Engine) evaluateLocked(now time.Time) bool {
+	changed := false
 	for _, s := range e.checks {
 		status := "up"
 		if s.config.Paused {
@@ -348,9 +365,10 @@ func (e *Engine) evaluateLocked(now time.Time) {
 				s.deliveryError = ""
 			}
 			s.status = status
-			e.signal()
+			changed = true
 		}
 	}
+	return changed
 }
 
 func (e *Engine) Snapshot() []CheckView {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +29,18 @@ checks:
     depends_on_regions: [az2]
 `, endpoint, testUUID)
 	return NewEngine(parseTestConfig(t, config), time.Now)
+}
+
+// Exercise delivery eligibility and its raw retry delay independently of
+// the worker's deadline and polling timers.
+func (e *Engine) prepareDelivery(parent context.Context) (*delivery, time.Duration) {
+	var d *delivery
+	var wait time.Duration
+	err := e.transact(parent, nil, func(now time.Time) { d, wait = e.prepareDeliveryLocked(parent, now) })
+	if err != nil {
+		return nil, time.Second
+	}
+	return d, wait
 }
 
 func startWebhookWorker(t *testing.T, e *Engine) (context.CancelFunc, <-chan struct{}) {
@@ -578,4 +591,60 @@ func mustJSON(t *testing.T, event WebhookEvent) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestWebhookWorkerEvaluatesDeadlinesDuringSlowDelivery(t *testing.T) {
+	requests := make(chan WebhookEvent, 4)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	var attempts atomic.Int32
+	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var event WebhookEvent
+		if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+			t.Error(err)
+			w.WriteHeader(400)
+			return
+		}
+		requests <- event
+		if attempts.Add(1) == 1 {
+			<-release
+			w.WriteHeader(503)
+			return
+		}
+		w.WriteHeader(204)
+	}))
+	defer receiver.Close()
+	config := simpleConfig + `    notify: true
+  - uuid: ` + otherUUID + `
+    name: Second
+    every: 5m
+    grace: 150ms
+    notify: true
+webhook:
+  name: test
+  url: ` + receiver.URL
+	e := NewEngine(parseTestConfig(t, config), time.Now)
+	cancel, done := startWebhookWorker(t, e)
+	defer func() { cancel(); <-done }()
+	defer unblock()
+	e.Ping(testUUID, Input{Kind: "fail"})
+	if got := receiveWebhookEvent(t, requests); got.Name != "Heartbeat" {
+		t.Fatal(got)
+	}
+	e.Ping(otherUUID, Input{Kind: "start"})
+	// Snapshot would evaluate the check itself and mask a stalled worker.
+	waitFor(t, "execution timeout during an outstanding webhook", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.checks[otherUUID].down
+	})
+	if attempts.Load() != 1 {
+		t.Fatal("overlapping webhook deliveries")
+	}
+	unblock()
+	for _, want := range []string{"Second", "Heartbeat"} {
+		if got := receiveWebhookEvent(t, requests); got.Name != want || got.Status != "down" {
+			t.Fatalf("got %+v, want %s down", got, want)
+		}
+	}
 }

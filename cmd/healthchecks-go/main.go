@@ -108,20 +108,6 @@ func run() error {
 			}
 		})
 	})
-	wg.Go(func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := e.Evaluate(); err != nil {
-					slog.Error("State evaluation failed", "error", err)
-				}
-			}
-		}
-	})
 	server := &http.Server{Addr: *listen, Handler: healthchecks.NewHandler(e, key), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	wg.Go(func() {
 		<-ctx.Done()

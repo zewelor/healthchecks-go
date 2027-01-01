@@ -136,19 +136,31 @@ Successful configuration reloads emit `WARN`; reload, storage, and server errors
 `HC_LOG_LEVEL=warn` suppresses accepted-ping records in all modes while retaining reloads and errors.
 An external collector can forward container logs to VictoriaLogs; the application does not send logs directly.
 
-PostgreSQL needs a persistent session; transaction-mode connection poolers are unsupported.
+Allow two persistent PostgreSQL sessions per process, one for state and sender ownership and
+one for `LISTEN`. Transaction-mode connection poolers are unsupported. During overlap a standby
+uses `NOTIFY` in the same transaction as each state change. Notifications wake the sender to read
+committed state. They carry no check data.
+
+The sender wakes for local changes, peer notifications, deadlines and retries. It rechecks state
+at least every 30 seconds when idle. A detected listener disconnect logs an error and switches to
+one-second polling until the listener reconnects. A silent connection failure can delay peer updates
+until the next recheck, and a failure that clears before then can go unreported.
+
 The container reads configuration as UID 65532. Mount the configuration directory for reloads;
 Kubernetes ConfigMap mounts must not use `subPath`.
 
 ## Rolling upgrades
 
-Keep one replica. For an image-only update, two compatible processes can briefly share the same database
+For the first upgrade from a release without `LISTEN` and `NOTIFY`, stop the old process before
+starting the new one (Kubernetes `Recreate`). Older workers cannot wake the new sender. Allow
+for a brief outage and keep ping retries enabled.
+
+Keep one replica. For later compatible image updates, two processes can briefly share the same database
 and identical parsed configuration. Start the replacement, wait for `/api/v3/status/` to return 200,
 then send SIGTERM to the old process and let it exit. In Kubernetes, use `RollingUpdate` with
 `maxSurge: 1` and `maxUnavailable: 0`. Keep client retries for connection failures during routing changes.
 
-When upgrading from a release that requires exclusive database access, stop the old process before
-starting the new one (`Recreate`). Never overlap incompatible schemas. Downgrades are unsupported.
+Never overlap incompatible schemas or releases requiring exclusive database access. Downgrades are unsupported.
 Change configuration separately while one process is running. During overlap a different configuration
 fails startup or reload, and the watcher retries a rejected reload after the other process exits.
 
@@ -156,7 +168,7 @@ Both instances serialize updates on the PostgreSQL runtime row, reading committe
 They use the PostgreSQL clock for ping times, deadlines, execution durations and webhook retries.
 Only the session holding the webhook lock sends notifications. On shutdown the sender finishes its
 current request and retries saving the result once if the database connection failed.
-The surviving worker checks for new work and lock availability every second when idle.
+An idle standby checks for sender lock availability every second.
 If the sender loses its database session during an HTTP request, another worker can retry the
 pending notification even while the original request is in flight. Notifications can be duplicated or
 arrive out of order. When successful `down` and `up` deliveries overlap, the worker sends the current
